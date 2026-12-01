@@ -730,22 +730,57 @@ async function deleteAllConversations(button) {
 	if (!ok) return;
 	button.disabled = true;
 	button.textContent = 'Deleting…';
+	// Off the current thread first, so the open socket does not hold (or
+	// re-create) a Durable Object that is being destroyed.
+	newConversation();
+
+	let totalDeleted = 0;
+	let remaining = null;
+	let failure = null;
 	try {
-		// Off the current thread first, so the open socket does not hold (or
-		// re-create) a Durable Object that is being destroyed.
-		newConversation();
 		// The Worker deletes in batches and reports what is left.
 		for (let i = 0; i < 100; i++) {
-			const result = await api('/api/conversations?confirm=all', { method: 'DELETE' });
-			if (!result || !result.remaining) break;
+			const result = await deleteAllBatch();
+			totalDeleted += result?.deleted ?? 0;
+			remaining = result?.remaining ?? 0;
+			if (!remaining) break;
+			// Nothing deleted but rows remain: stop rather than spin.
+			if (!result?.deleted) {
+				failure = new Error('the server stopped making progress');
+				break;
+			}
+			button.textContent = `Deleting… (${remaining} left)`;
 		}
+		if (!failure && remaining) failure = new Error('gave up after too many batches');
+	} catch (err) {
+		failure = err;
+	}
+
+	if (!failure) {
 		historyItems = [];
 		historyCursor = null;
 		renderHistory();
-	} catch (err) {
-		button.disabled = false;
-		button.textContent = 'Delete all conversations';
-		alert(`Delete failed: ${err.message}`);
+		return;
+	}
+
+	// Partial or failed run: some threads may already be gone, so resync the
+	// list from the server instead of trusting the stale local copy.
+	button.disabled = false;
+	button.textContent = 'Delete all conversations';
+	const done = totalDeleted ? ` ${totalDeleted} conversation(s) were deleted before it stopped.` : '';
+	alert(`Delete failed: ${failure.message}.${done} You can try again to remove the rest.`);
+	loadHistory();
+}
+
+// One batch, retried on transient errors (network blips, 5xx) with backoff.
+async function deleteAllBatch(attempts = 3) {
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await api('/api/conversations?confirm=all', { method: 'DELETE' });
+		} catch (err) {
+			if (attempt >= attempts) throw err;
+			await new Promise((r) => setTimeout(r, 500 * 2 ** (attempt - 1)));
+		}
 	}
 }
 

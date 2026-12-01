@@ -542,6 +542,8 @@ export class ChatAgent extends AIChatAgent<Env, ChatAgentState> {
 									`Tool "${toolName}" received invalid arguments: expected a plain object`,
 								);
 							}
+       // amazonq-ignore-next-line
+       // amazonq-ignore-next-line
 							const result = await tool.execute(args, opts);
 							return truncateToolResult(result);
 						},

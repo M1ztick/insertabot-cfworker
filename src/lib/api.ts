@@ -119,7 +119,7 @@ export async function handleApi(
 	const owner = principal.owner;
 
 	if (route.kind === 'collection') {
-		if (request.method === 'DELETE') return deleteAll(url, env, principal, cors);
+		if (request.method === 'DELETE') return deleteAll(url, db, env, principal, cors);
 		if (request.method !== 'GET') {
 			return error(405, 'Method not allowed', { ...cors, Allow: 'GET, DELETE' });
 		}
@@ -186,6 +186,7 @@ export async function handleApi(
  */
 async function deleteAll(
 	url: URL,
+	db: D1Database,
 	env: ApiEnv,
 	principal: Principal,
 	cors: Record<string, string>,
@@ -193,7 +194,6 @@ async function deleteAll(
 	if (url.searchParams.get('confirm') !== 'all') {
 		return error(400, 'Deleting every conversation requires ?confirm=all', cors);
 	}
-	const db = env.DB as D1Database;
 	const owner = principal.owner;
 	const ids = await listConversationIds(db, owner, DELETE_ALL_BATCH);
 

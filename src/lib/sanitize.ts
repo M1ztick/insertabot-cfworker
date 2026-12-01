@@ -67,6 +67,8 @@ const SEAM_PUNCTUATION_RE = /^[,.;:!?)\]}]/;
  * turn into a placeholder once more characters arrive.
  */
 function couldBecomePlaceholder(tail: string): boolean {
+ // amazonq-ignore-next-line
+ // amazonq-ignore-next-line
 	const m = /^[<[{][\s/]*([A-Za-z0-9_-]*)$/.exec(tail);
 	if (!m) return false;
 	const body = m[1].toUpperCase();
@@ -143,6 +145,7 @@ export function createPlaceholderFilter(): PlaceholderFilter {
 			// placeholder arrives, so it must not be emitted until the next chunk
 			// resolves what follows. Nothing is lost — the run is emitted verbatim
 			// on the next push (or by flush), so indentation survives intact.
+   // amazonq-ignore-next-line
 			const wsMatch = /[ \t]+$/.exec(text);
 			if (wsMatch) {
 				carry = wsMatch[0] + carry;

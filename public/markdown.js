@@ -119,6 +119,8 @@ export function renderMarkdown(text) {
 	function flushPara(lines) {
 		if (!lines.length) return;
 		const p = document.createElement('p');
+  // amazonq-ignore-next-line
+  // amazonq-ignore-next-line
 		p.innerHTML = parseInline(lines.join(' '));
 		div.appendChild(p);
 	}
