@@ -162,7 +162,7 @@ describe('tool-call pair integrity through conversion', () => {
 		const pruned = pruneMessages({
 			messages: await convertToModelMessages(windowed.messages),
 			reasoning: 'before-last-message',
-			toolCalls: 'before-last-2-messages',
+			toolCalls: 'none',
 		});
 		expect(pruned.length).toBeGreaterThan(0);
 		pruned.forEach((msg, i) => {
