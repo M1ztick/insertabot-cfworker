@@ -57,15 +57,21 @@ export interface ContextWindowOptions {
 }
 
 export const DEFAULT_CONTEXT_WINDOW: Required<ContextWindowOptions> = {
-	// Sized for DeepSeek V4.1 Flash (1M-token window). The old 6k budget was
-	// set for Kimi K2.x, where input cost dominated; at that size a single
-	// large tool result (up to ~3k tokens, see TOOL_RESULT_LIMIT) crowded out
-	// most of the conversation. 32k keeps a long working memory while staying
-	// far below the range where long-context quality degrades, and with
-	// sessionAffinity most of it is billed at the cached-input rate.
-	maxTokens: 32_000,
+	// Sized to the model's full window. DeepSeek V4.1 Flash accepts 1,048,576
+	// tokens; 900k of replayed history leaves ~148k for the system prompt, the
+	// memory block, tool schemas, the reply, and error in the 4-chars-per-token
+	// estimate below (which can be off by 20%+ for code and non-English text).
+	//
+	// The earlier 32k budget kept turns cheap but made the agent forget its own
+	// work partway through long tasks. Trade-offs of the larger window:
+	//   - Cost: a full window is ~$0.27 of fresh input per model call, or about
+	//     $0.005 when it hits the prefix cache (sessionAffinity below).
+	//   - Quality: answers get less precise as the window fills; very long
+	//     threads are still better started fresh.
+	maxTokens: 900_000,
 	minRecentMessages: 4,
-	maxMessages: 80,
+	// Effectively unbounded: the token budget above is the real limit.
+	maxMessages: 5_000,
 };
 
 /** Rough chars-per-token ratio for English prose and code. */
