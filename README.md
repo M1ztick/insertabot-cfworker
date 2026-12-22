@@ -143,6 +143,10 @@ npx wrangler secret put SERVICE_TOKEN_OWNERS
 Deploys to the custom domain configured in `wrangler.jsonc`
 (`cfworker.insertabot.io`).
 
+## Running your own server
+
+See [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md) for deploying this Worker on your own Cloudflare account and pointing the Android app at it.
+
 ## Configuration
 
 | Setting | Where | Notes |
@@ -193,3 +197,7 @@ Deploys to the custom domain configured in `wrangler.jsonc`
   architecture; older design docs describing a REST `/v1/chat/completions`
   API with hard-coded Tavily/GitHub tools have been removed as they no
   longer reflect this codebase.
+
+## License
+
+GNU Affero General Public License v3.0. See [LICENSE](LICENSE).
