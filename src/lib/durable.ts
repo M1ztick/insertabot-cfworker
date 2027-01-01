@@ -305,12 +305,14 @@ export class ChatAgent extends AIChatAgent<Env, ChatAgentState> {
 	}
 
 	/** Every history write — user turns, finished replies, tool results — lands here. */
-	async persistMessages(
+	override async persistMessages(
 		messages: UIMessage[],
 		excludeBroadcastIds?: string[],
 		options?: { _deleteStaleRows?: boolean },
 	): Promise<void> {
-		await super.persistMessages(messages, excludeBroadcastIds, options);
+		// Keep the server's copy of a reply when a client sends back a text-only
+		// one. See src/lib/history.ts for why and for the exact rule.
+		await super.persistMessages(preferServerWork(messages, this.messages), excludeBroadcastIds, options);
 		this.scheduleIndexSync();
 	}
 
@@ -599,18 +601,6 @@ export class ChatAgent extends AIChatAgent<Env, ChatAgentState> {
 		this.cachedTools = Object.freeze(built);
 		this.toolsDirty = false;
 		return this.cachedTools;
-	}
-
-	/**
-	 * Keep the server's copy of assistant replies when a client sends back a
-	 * text-only copy. See src/lib/history.ts for why and for the exact rule.
-	 */
-	override async persistMessages(
-		messages: UIMessage[],
-		excludeBroadcastIds?: string[],
-		options?: { _deleteStaleRows?: boolean },
-	): Promise<void> {
-		return super.persistMessages(preferServerWork(messages, this.messages), excludeBroadcastIds, options);
 	}
 
 	/**

@@ -4,10 +4,12 @@ import { createTestD1 } from './helpers/d1';
 // The real getAgentByName needs a Workers runtime. Record which Durable
 // Object name the route asks for, which is what the delete path must get right.
 const purged: string[] = [];
+let purgeError: Error | null = null;
 vi.mock('agents', () => ({
 	getAgentByName: async (_ns: unknown, name: string) => ({
 		purge: async () => {
 			purged.push(name);
+			if (purgeError) throw purgeError;
 		},
 	}),
 }));
@@ -31,6 +33,7 @@ let currentEnv: { DB: ReturnType<typeof createTestD1>; ChatAgent: object };
 
 beforeEach(async () => {
 	purged.length = 0;
+	purgeError = null;
 	const DB = createTestD1();
 	await ensureSchema(DB);
 	currentEnv = { DB, ChatAgent: {} };
@@ -170,5 +173,21 @@ describe('delete all also clears account tools', () => {
 		expect(await res.json()).toEqual({ deleted: 1, remaining: 0, toolsDeleted: 1 });
 		expect((await readRegistry(currentEnv.DB, key, alice.owner)).known.size).toBe(0);
 		expect((await readRegistry(currentEnv.DB, key, bob.owner)).tools).toHaveLength(1);
+	});
+});
+
+describe('deleting a conversation whose object shuts down early', () => {
+	// destroy() aborts the object, which can beat the reply to purge().
+	it('still removes the list entry', async () => {
+		purgeError = new Error('destroyed');
+		const res = await call(alice, 'DELETE', '/api/conversations/c1');
+		expect(res.status).toBe(204);
+		expect(await getConversation(currentEnv.DB, alice.owner, 'c1')).toBeNull();
+	});
+
+	it('keeps the entry when the purge really failed', async () => {
+		purgeError = new Error('storage unavailable');
+		await expect(call(alice, 'DELETE', '/api/conversations/c1')).rejects.toThrow('storage unavailable');
+		expect(await getConversation(currentEnv.DB, alice.owner, 'c1')).not.toBeNull();
 	});
 });

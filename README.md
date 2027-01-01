@@ -49,9 +49,11 @@ Workers AI binding (env.AI)    DeepSeek V4.1 Flash (research: low reasoning / co
   connected client so reopening a thread on another device shows its history.
 - **`src/lib/utils.ts`** — small shared helpers (CORS headers, JSON
   responses, error formatting).
-- **`public/`** — a dependency-free frontend: capped-retry WebSocket
-  reconnection, client-side image compression before upload, and an
-  "Add-ons" panel for connecting/removing MCP servers at runtime.
+- **`public/`** — a dependency-free frontend: WebSocket reconnection that
+  resumes a reply in progress, client-side image compression before upload,
+  and an "Add-ons" panel for connecting/removing MCP servers at runtime.
+- **`public/turn.js`** — turns the agent's response frames into the text and
+  tool calls of one reply. No DOM, so the protocol handling is unit-testable.
 - **`public/markdown.js`** — the hand-rolled Markdown renderer, kept in its
   own module so its escaping logic is unit-testable without a DOM. Output is
   assigned via `innerHTML`, so `escHtml()` and `safeUrl()` are a security
