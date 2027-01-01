@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 // @ts-expect-error — plain-JS frontend module, no type declarations by design.
-import { escHtml, parseInline, safeUrl } from '../public/markdown.js';
+import { escHtml, markdownToHtml, parseInline, safeUrl } from '../public/markdown.js';
 
 describe('escHtml', () => {
 	it('escapes the five characters that matter inside an attribute', () => {
@@ -141,5 +141,79 @@ describe('parseInline formatting still works', () => {
 
 	it('escapes markup inside inline code', () => {
 		expect(parseInline('`<script>`')).toBe('<code>&lt;script&gt;</code>');
+	});
+});
+
+describe('parseInline code spans and links', () => {
+	it('leaves markup inside a code span alone', () => {
+		expect(parseInline('call `__init__` or `a ** b ** c`')).toBe(
+			'call <code>__init__</code> or <code>a ** b ** c</code>',
+		);
+	});
+
+	it('links a bare URL, keeping underscores and leaving the full stop out', () => {
+		const html = parseInline('See https://example.com/a_b_c.');
+		expect(html).toContain('href="https://example.com/a_b_c"');
+		expect(html.endsWith('</a>.')).toBe(true);
+	});
+
+	it('keeps brackets that belong to a link target', () => {
+		expect(parseInline('[A](https://example.com/A_(b))')).toContain('href="https://example.com/A_(b)"');
+	});
+
+	it('cannot be tricked by a forged placeholder or one inside a target', () => {
+		expect(parseInline('\u00000\u0000 `x`')).toBe('0 <code>x</code>');
+		expect(parseInline('[y](`z`)')).toContain('href="#"');
+	});
+
+	it('escapes markup in every position', () => {
+		const evil = '<img src=x onerror=alert(1)>';
+		for (const text of [evil, `\`${evil}\``, `[${evil}](https://a.com)`, `| ${evil} |\n|---|\n| ${evil} |`, `- ${evil}`]) {
+			expect(markdownToHtml(text)).not.toContain('<img');
+		}
+	});
+});
+
+describe('markdownToHtml', () => {
+	it('renders a table, including a pipe inside a code span', () => {
+		const html = markdownToHtml('| Plan | Price |\n|---|---:|\n| Plus | $9.99 |\n| `a|b` | 2 |');
+		expect(html).toContain('<th>Plan</th><th>Price</th>');
+		expect(html).toContain('<td>Plus</td><td>$9.99</td>');
+		expect(html).toContain('<td><code>a|b</code></td><td>2</td>');
+	});
+
+	it('does not take a sentence with a pipe for a table', () => {
+		expect(markdownToHtml('a | b\n\nc')).toBe('<p>a | b</p><p>c</p>');
+	});
+
+	// Each step used to become a list of its own, so every one was numbered 1.
+	it('keeps one numbered list across blank lines and nested blocks', () => {
+		const html = markdownToHtml('1. One\n\n2. Two\n\n   ```js\n   let a;\n   ```\n\n3. Three');
+		expect(html.match(/<ol/g)).toHaveLength(1);
+		expect(html.match(/<li>/g)).toHaveLength(3);
+		expect(html).toContain('<pre><code>let a;</code></pre>');
+	});
+
+	it('keeps the number of a list that does not start at 1', () => {
+		expect(markdownToHtml('4. Four\n5. Five')).toContain('<ol start="4">');
+	});
+
+	it('nests lists', () => {
+		expect(markdownToHtml('- a\n  - b\n  - c\n- d')).toBe(
+			'<ul><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ul>',
+		);
+	});
+
+	it('renders headings down to level 6', () => {
+		expect(markdownToHtml('#### Four')).toBe('<h4>Four</h4>');
+	});
+
+	it('keeps code block indentation and shows a block that is still streaming', () => {
+		expect(markdownToHtml('```\ndef f():\n    return 1')).toBe('<pre><code>def f():\n    return 1</code></pre>');
+	});
+
+	it('survives pathological nesting', () => {
+		expect(() => markdownToHtml('> '.repeat(5000) + 'x')).not.toThrow();
+		expect(() => markdownToHtml('- '.repeat(5000) + 'x')).not.toThrow();
 	});
 });

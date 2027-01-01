@@ -361,7 +361,9 @@
 			}
 			.bubble-content strong {
 				color: var(--text);
-				font-weight: 700;
+				/* 600, not 700: Syne has no 700 here, so the browser used the 800
+				   cut, which is an extra-wide display face. */
+				font-weight: 600;
 			}
 			.bubble-content em {
 				color: var(--text-muted);
@@ -420,6 +422,25 @@
 				text-transform: uppercase;
 				letter-spacing: 0.07em;
 			}
+			.bubble-content h4,
+			.bubble-content h5,
+			.bubble-content h6 {
+				font-size: 0.95em;
+				font-weight: 600;
+				margin-block: 1em 0.4em;
+			}
+			.bubble-content li > ul,
+			.bubble-content li > ol,
+			.bubble-content li > pre {
+				margin-block: 0.35em;
+			}
+			.bubble-content blockquote > :last-child {
+				margin-block-end: 0;
+			}
+			.bubble-content .table-scroll {
+				overflow-x: auto;
+				margin-block: 0.75em;
+			}
 			.bubble-content h1:first-child,
 			.bubble-content h2:first-child,
 			.bubble-content h3:first-child {
@@ -448,7 +469,6 @@
 				inline-size: 100%;
 				border-collapse: collapse;
 				font-size: 0.85em;
-				margin-block: 0.75em;
 			}
 			.bubble-content th,
 			.bubble-content td {
@@ -510,6 +530,43 @@
 			.tool-pill::before {
 				content: '⚙';
 				font-size: 0.7rem;
+			}
+			.tool-pill.failed {
+				color: var(--magenta);
+				border-color: var(--border-magenta);
+				background: rgba(245, 0, 160, 0.07);
+			}
+			.tool-pills {
+				display: flex;
+				flex-wrap: wrap;
+				gap: 0 6px;
+				margin-block: 4px;
+			}
+
+			/* Errors and "Stopped": about the chat, not part of it. */
+			.chat-notice {
+				max-inline-size: 720px;
+				margin: 0 auto;
+				font-size: 0.8rem;
+				line-height: 1.5;
+				color: var(--text-muted);
+				text-align: center;
+				overflow-wrap: anywhere;
+			}
+			.chat-notice.error {
+				padding: 8px 14px;
+				color: var(--text);
+				background: rgba(245, 0, 160, 0.07);
+				border: 1px solid var(--border-magenta);
+				border-radius: 8px;
+			}
+
+			#composer-hint {
+				max-inline-size: 720px;
+				margin: 0 auto 8px;
+				font-size: 0.8rem;
+				line-height: 1.4;
+				color: var(--text-muted);
 			}
 
 			/* ── Input area ── */
@@ -687,9 +744,12 @@
 				display: flex;
 				flex-direction: column;
 				transform: translateX(100%);
-				transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+				/* Hidden, not just off-screen, so Tab does not walk through the
+				   buttons and fields of a closed panel. */
+				visibility: hidden;
+				transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1), visibility 0.25s;
 			}
-			.addons-panel.open { transform: translateX(0); }
+			.addons-panel.open { transform: translateX(0); visibility: visible; }
 
 			/* ── History drawer (mirrors the Add-ons panel, from the other edge) ── */
 			#history-btn[hidden] { display: none !important; }
@@ -1156,13 +1216,6 @@
 					padding: 10px 12px;
 					font-size: 0.9em;
 				}
-				/* Tables scroll horizontally instead of stretching the layout. */
-				.bubble-content table {
-					display: block;
-					overflow-x: auto;
-					white-space: nowrap;
-				}
-
 				.empty-state h2 {
 					font-size: 1.1rem;
 				}
@@ -1371,6 +1424,7 @@
 
 		<div class="input-wrap">
 			<div id="preview-strip"></div>
+			<p id="composer-hint" role="status" hidden></p>
 			<div class="input-inner">
 				<button id="attach" title="Attach image" disabled>
 					<svg
@@ -1387,7 +1441,7 @@
 					</svg>
 				</button>
 				<input type="file" id="file-input" accept="image/*" multiple hidden />
-				<textarea id="input" placeholder="Message InsertaBot…" rows="1" disabled></textarea>
+				<textarea id="input" placeholder="Message InsertaBot…" aria-label="Message" rows="1"></textarea>
 				<button id="send" disabled>Send</button>
 			</div>
 		</div>

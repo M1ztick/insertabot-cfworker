@@ -30,7 +30,7 @@ import {
 	normalizeTitle,
 	renameConversation,
 } from './conversations';
-import { jsonResponse } from './utils';
+import { errorMessage, jsonResponse } from './utils';
 import { deleteAllTools, ensureToolsSchema } from './tools';
 
 export const API_PREFIX = '/api/';
@@ -59,6 +59,22 @@ const agentByName = getAgentByName as unknown as (
 	namespace: DurableObjectNamespace,
 	name: string,
 ) => Promise<PurgeableStub>;
+
+/**
+ * Destroy one conversation's Durable Object.
+ *
+ * destroy() wipes the object's storage and then aborts it, and the abort can
+ * overtake the reply to this call. The call then throws although the data is
+ * gone, which used to skip removing the index row and leave an empty entry in
+ * the history list. That one error means the purge worked.
+ */
+async function purge(stub: PurgeableStub): Promise<void> {
+	try {
+		await stub.purge();
+	} catch (err) {
+		if (!/\bdestroyed\b/.test(errorMessage(err))) throw err;
+	}
+}
 
 export interface ApiEnv {
 	DB?: D1Database;
@@ -157,7 +173,7 @@ export async function handleApi(
 			// WebSocket route derives, so this can only reach the caller's own.
 			const name = scopedInstanceId(principal, id);
 			const stub = await agentByName(env.ChatAgent, name);
-			await stub.purge();
+			await purge(stub);
 			const removed = await deleteConversation(db, owner, id);
 			// 204 either way: after this call the conversation does not exist,
 			// which is what the client asked for. Report whether it was listed.
@@ -203,7 +219,7 @@ async function deleteAll(
 		await Promise.all(
 			chunk.map(async (id) => {
 				const stub = await agentByName(env.ChatAgent, scopedInstanceId(principal, id));
-				await stub.purge();
+				await purge(stub);
 				if (await deleteConversation(db, owner, id)) deleted++;
 			}),
 		);

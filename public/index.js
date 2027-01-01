@@ -1,11 +1,13 @@
 import { renderMarkdown } from './markdown.js';
 import { stripPlaceholders } from './sanitize.js';
+import { applyChunk, createTurn, partsOfMessage, readFrame, textPartsOf } from './turn.js';
 
 // ── Config ──────────────────────────────────────────────────────────────────
 const EMPTY_TITLE = 'InsertaBot';
 const EMPTY_SUBTITLE =
 	'Your AI web presence assistant. Ask anything, attach images, or let me handle tasks for you.';
-const MAX_RETRIES = 5;
+/** Failed attempts before the header offers a manual Reconnect. Retries go on regardless. */
+const RETRIES_BEFORE_BUTTON = 5;
 const MAX_RECONNECT_DELAY_MS = 16000;
 const STREAM_RENDER_INTERVAL_MS = 80;
 const MAX_IMAGE_DIMENSION = 1024;
@@ -13,6 +15,13 @@ const MAX_IMAGE_QUALITY = 0.85;
 const MAX_PENDING_IMAGES = 4;
 const RPC_TIMEOUT_MS = 15000;
 const HISTORY_PAGE_SIZE = 30;
+/** The agent updates the conversation index just after a turn ends. */
+const INDEX_SETTLE_MS = 600;
+/** How close to the end counts as "following" a reply as it streams in. */
+const FOLLOW_THRESHOLD_PX = 80;
+/** How long an idle socket may take to answer before it is treated as dead. */
+const PROBE_TIMEOUT_MS = 5000;
+const DRAFT_KEY = 'ib_draft';
 
 // ── Plan + API key resolution ───────────────────────────────────────────────
 // Priority: URL param ?plan= / ?key= → <meta> tags → demo defaults.
@@ -56,15 +65,20 @@ const dot = document.getElementById('dot');
 const statusTxt = document.getElementById('status-text');
 const lightbox = document.getElementById('lightbox');
 const lightboxImg = document.getElementById('lightbox-img');
+const hintEl = document.getElementById('composer-hint');
 const reconnectBtn = document.createElement('button');
 
 reconnectBtn.className = 'btn-ghost';
 reconnectBtn.textContent = 'Reconnect';
 reconnectBtn.style.display = 'none';
 reconnectBtn.addEventListener('click', () => {
-	retryCount = 0;
-	reconnectBtn.style.display = 'none';
-	connect();
+	if (signedOut) {
+		// Cloudflare Access shows its sign-in page on a full page load.
+		sessionStorage.setItem(DRAFT_KEY, inputEl.value);
+		location.reload();
+		return;
+	}
+	reconnectNow();
 });
 
 // ── Session / state ─────────────────────────────────────────────────────────
@@ -92,6 +106,14 @@ let cancelledRequestId = null;
 let ws = null;
 let retryDelay = 1000;
 let retryCount = 0;
+let retryTimer = 0;
+let probeTimer = 0;
+/** Cloudflare Access turned us away: reconnecting cannot work until they sign in. */
+let signedOut = false;
+/** False while the reader has scrolled up, so new text does not drag them back down. */
+let following = true;
+let hintTimer = 0;
+let loadingTimer = 0;
 let addonsOpen = false;
 let historyOpen = false;
 /** Set once /health reports the Worker has a conversation index. */
@@ -99,7 +121,6 @@ let historyAvailable = false;
 let historyCursor = null;
 let historyItems = [];
 const pendingRpc = new Map();
-let renderFrame = 0;
 
 // ── Empty state ─────────────────────────────────────────────────────────────
 function buildEmptyState() {
@@ -124,27 +145,58 @@ function hideEmpty() {
 // ── UI helpers ──────────────────────────────────────────────────────────────
 function setConnected(yes) {
 	dot.className = 'dot' + (yes ? ' on' : '');
-	statusTxt.textContent = yes ? 'Connected' : 'Reconnecting…';
-	inputEl.disabled = !yes || busy;
+	if (yes) {
+		signedOut = false;
+		statusTxt.textContent = 'Connected';
+	} else if (signedOut) {
+		statusTxt.textContent = 'Signed out';
+	} else {
+		statusTxt.textContent = retryCount < RETRIES_BEFORE_BUTTON ? 'Reconnecting…' : 'Offline';
+	}
+	reconnectBtn.textContent = signedOut ? 'Sign in' : 'Reconnect';
+	reconnectBtn.style.display = yes || (!signedOut && retryCount < RETRIES_BEFORE_BUTTON) ? 'none' : '';
+	// The text box stays usable throughout: disabling it dropped the cursor
+	// mid-sentence on every network blip. send() holds the message instead.
 	sendBtn.disabled = !yes;
-	attachBtn.disabled = !yes || busy;
-	reconnectBtn.style.display = yes || retryCount < MAX_RETRIES ? 'none' : '';
+	attachBtn.disabled = !yes;
 }
 
 function setBusy(yes) {
 	busy = yes;
 	if (!yes) activeRequestId = null;
-	inputEl.disabled = yes;
-	attachBtn.disabled = yes;
 	// The same button sends and stops, so it stays enabled while a turn runs.
+	// The text box does too, so the next message can be written meanwhile.
 	sendBtn.classList.toggle('stop', yes);
 	sendBtn.textContent = yes ? 'Stop' : 'Send';
 	sendBtn.setAttribute('aria-label', yes ? 'Stop generating' : 'Send');
 }
 
-function scrollBottom() {
-	msgList.scrollTop = msgList.scrollHeight;
+/** A short note above the text box that clears itself. */
+function showHint(text) {
+	hintEl.textContent = text;
+	hintEl.hidden = false;
+	clearTimeout(hintTimer);
+	hintTimer = setTimeout(clearHint, 6000);
 }
+
+function clearHint() {
+	clearTimeout(hintTimer);
+	hintEl.hidden = true;
+	hintEl.textContent = '';
+}
+
+function scrollBottom({ force = false } = {}) {
+	if (force) following = true;
+	if (following) msgList.scrollTop = msgList.scrollHeight;
+}
+
+msgList.addEventListener(
+	'scroll',
+	() => {
+		following = msgList.scrollHeight - msgList.scrollTop - msgList.clientHeight < FOLLOW_THRESHOLD_PX;
+	},
+	{ passive: true },
+);
 
 function addRow(role, id) {
 	hideEmpty();
@@ -163,31 +215,50 @@ function addRow(role, id) {
 	return bubble;
 }
 
-function extractText(msg) {
-	if (Array.isArray(msg.parts)) {
-		const txt = msg.parts
-			.filter((p) => p.type === 'text')
-			.map((p) => p.text)
-			.join('');
-		if (txt) return txt;
+/** Draw text and tool calls in the order they happened. */
+function renderParts(bubbleEl, parts) {
+	let pills = null;
+	for (const part of parts) {
+		if (part.type === 'text') {
+			const text = stripPlaceholders(part.text);
+			if (!text.trim()) continue;
+			pills = null;
+			bubbleEl.appendChild(renderMarkdown(text));
+			continue;
+		}
+		if (!pills) {
+			pills = document.createElement('div');
+			pills.className = 'tool-pills';
+			bubbleEl.appendChild(pills);
+		}
+		// A long task can call one tool dozens of times: count repeats on one pill.
+		const prev = pills.lastElementChild;
+		if (prev && prev.dataset.name === part.name && prev.dataset.state === part.state && !part.error) {
+			prev.dataset.count = String(Number(prev.dataset.count) + 1);
+			prev.textContent = `${part.name} ×${prev.dataset.count}`;
+			continue;
+		}
+		const pill = document.createElement('div');
+		pill.className = `tool-pill ${part.state}`;
+		pill.dataset.name = part.name;
+		pill.dataset.state = part.state;
+		pill.dataset.count = '1';
+		pill.textContent = part.state === 'failed' ? `${part.name} failed` : part.name;
+		if (part.error) pill.title = part.error;
+		pills.appendChild(pill);
 	}
-	if (typeof msg.content === 'string') return msg.content;
-	return '';
-}
-
-/** Text for display: assistant output goes through the placeholder scrub. */
-function displayText(msg) {
-	const text = extractText(msg);
-	return msg.role === 'assistant' ? stripPlaceholders(text) : text;
 }
 
 function setBubbleContent(bubbleEl, msg) {
 	bubbleEl.innerHTML = '';
-	const text = displayText(msg);
-	if (text) {
-		if (msg.role === 'assistant') {
-			bubbleEl.appendChild(renderMarkdown(text));
-		} else {
+	if (msg.role === 'assistant') {
+		renderParts(bubbleEl, partsOfMessage(msg));
+	} else {
+		const text = partsOfMessage(msg)
+			.filter((p) => p.type === 'text')
+			.map((p) => p.text)
+			.join('');
+		if (text.trim()) {
 			const span = document.createElement('span');
 			span.textContent = text;
 			bubbleEl.appendChild(span);
@@ -204,26 +275,32 @@ function setBubbleContent(bubbleEl, msg) {
 	}
 }
 
-function addToolPill(name) {
-	if (!streaming) return;
-	const pill = document.createElement('div');
-	pill.className = 'tool-pill';
-	pill.textContent = name;
-	streaming.bubbleEl.appendChild(pill);
+/**
+ * A line about the chat rather than part of it: an error, or "Stopped".
+ * Never added to `messages`. Those are sent back with every turn, so an error
+ * written into a reply was stored, and read by the model as its own words.
+ */
+function addNotice(text, kind = '') {
+	hideEmpty();
+	const el = document.createElement('div');
+	el.className = `chat-notice ${kind}`.trim();
+	el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+	el.textContent = text;
+	msgList.appendChild(el);
 	scrollBottom();
 }
 
 function renderAll() {
+	clearTimeout(loadingTimer);
 	msgList.innerHTML = '';
-	if (messages.length === 0) {
-		showEmpty();
-		return;
-	}
 	for (const m of messages) {
 		const bubble = addRow(m.role, m.id);
 		setBubbleContent(bubble, m);
+		// A turn stopped before it said anything is stored with no content.
+		if (!bubble.childNodes.length) bubble.parentElement.remove();
 	}
-	scrollBottom();
+	if (!msgList.childNodes.length) showEmpty();
+	scrollBottom({ force: true });
 }
 
 // ── Lightbox ─────────────────────────────────────────────────────────────────
@@ -234,8 +311,8 @@ function openLightbox(src) {
 lightbox.addEventListener('click', () => lightbox.classList.remove('open'));
 
 // ── Add-ons panel ─────────────────────────────────────────────────────────────
-function toggleAddons() {
-	addonsOpen = !addonsOpen;
+function toggleAddons(force) {
+	addonsOpen = typeof force === 'boolean' ? force : !addonsOpen;
 	document.getElementById('addons-backdrop').classList.toggle('open', addonsOpen);
 	document.getElementById('addons-panel').classList.toggle('open', addonsOpen);
 }
@@ -454,11 +531,16 @@ attachBtn.addEventListener('click', () => fileInputEl.click());
 fileInputEl.addEventListener('change', async () => {
 	const files = Array.from(fileInputEl.files || []);
 	for (const file of files) {
-		if (pendingImages.length >= MAX_PENDING_IMAGES) break;
+		if (pendingImages.length >= MAX_PENDING_IMAGES) {
+			showHint(`You can attach up to ${MAX_PENDING_IMAGES} images per message.`);
+			break;
+		}
 		try {
 			const compressed = await resizeAndCompress(file);
 			pendingImages.push(compressed);
-		} catch {}
+		} catch {
+			showHint(`This browser can't read “${file.name}” as an image. Try a PNG or JPEG.`);
+		}
 	}
 	fileInputEl.value = '';
 	updatePreviewStrip();
@@ -467,61 +549,69 @@ fileInputEl.addEventListener('change', async () => {
 // ── Streaming helpers (batched for performance) ─────────────────────────────
 function startStream(msgId) {
 	if (streaming) finalizeStream();
+	// After a reconnect the agent replays the turn from its start, so a partial
+	// copy already on the page is replaced rather than repeated.
+	if (msgId) {
+		messages = messages.filter((m) => m.id !== msgId);
+		for (const row of msgList.querySelectorAll('.msg-row.assistant')) {
+			if (row.dataset.id === msgId) row.remove();
+		}
+	}
 	const bubble = addRow('assistant', msgId);
 	const cursor = document.createElement('span');
 	cursor.className = 'cursor';
 	bubble.appendChild(cursor);
-	streaming = { id: msgId, bubbleEl: bubble, text: '', cursor, dirty: false };
+	streaming = { id: msgId, bubbleEl: bubble, turn: createTurn(), cursor, timer: 0 };
 }
 
-function scheduleRender() {
-	if (!streaming || streaming.dirty) return;
-	streaming.dirty = true;
-	renderFrame = requestAnimationFrame(() => {
-		if (!streaming) return;
-		streaming.dirty = false;
-		const { bubbleEl, cursor, text } = streaming;
-		bubbleEl.innerHTML = '';
-		const content = renderMarkdown(stripPlaceholders(text));
-		bubbleEl.appendChild(content);
-		bubbleEl.appendChild(cursor);
-		scrollBottom();
-	});
-}
-
-function appendChunk(delta) {
+function drawStream() {
 	if (!streaming) return;
-	streaming.text += delta;
-	streaming.dirty = false;
-	const now = performance.now();
-	const lastRender = streaming.lastRender || 0;
-	// Re-render on punctuation/whitespace boundaries or after interval, to balance
-	// responsiveness with DOM churn.
-	const boundaryChars = /[\s\n\.,;:!?)]$/;
-	if (now - lastRender > STREAM_RENDER_INTERVAL_MS || boundaryChars.test(delta)) {
-		scheduleRender();
-		streaming.lastRender = now;
-	}
-}
-
-function finalizeStream() {
-	if (!streaming) return;
-	cancelAnimationFrame(renderFrame);
-	const { bubbleEl, cursor, id } = streaming;
-	const text = stripPlaceholders(streaming.text);
-	if (bubbleEl.contains(cursor)) bubbleEl.removeChild(cursor);
+	clearTimeout(streaming.timer);
+	streaming.timer = 0;
+	const { bubbleEl, cursor, turn } = streaming;
 	bubbleEl.innerHTML = '';
-	bubbleEl.appendChild(renderMarkdown(text));
-	if (!messages.some((m) => m.id === id)) {
+	renderParts(bubbleEl, turn.parts);
+	bubbleEl.appendChild(cursor);
+	scrollBottom();
+}
+
+/** One redraw per interval, however many chunks arrive in it. */
+function scheduleRender() {
+	if (!streaming || streaming.timer) return;
+	streaming.timer = setTimeout(drawStream, STREAM_RENDER_INTERVAL_MS);
+}
+
+/**
+ * Settle the bubble being streamed. Does not end the turn: see endTurn().
+ *
+ * `keep: false` leaves the text on the page but out of `messages`. Used when the
+ * connection drops: `messages` goes back with the next turn, and half a reply
+ * would overwrite the full one the agent went on to store.
+ */
+function finalizeStream({ keep = true } = {}) {
+	if (!streaming) return;
+	drawStream();
+	const { bubbleEl, cursor, id, turn } = streaming;
+	cursor.remove();
+	streaming = null;
+	if (!bubbleEl.childNodes.length) {
+		bubbleEl.parentElement.remove();
+		return;
+	}
+	const parts = textPartsOf(turn);
+	if (keep && parts.length && !messages.some((m) => m.id === id)) {
 		messages.push({
 			id,
 			role: 'assistant',
-			content: text,
-			parts: [{ type: 'text', text }],
+			content: parts.map((p) => p.text).join('\n\n'),
+			parts,
 			createdAt: new Date().toISOString(),
 		});
 	}
-	streaming = null;
+}
+
+function endTurn(options) {
+	finalizeStream(options);
 	setBusy(false);
 }
 
@@ -532,9 +622,9 @@ function finalizeStream() {
  * (so its close does not trigger a retry against the old id) and the agent
  * sends the stored transcript once the new one opens.
  */
-function openConversation(id) {
-	if (streaming) finalizeStream();
-	setBusy(false);
+function openConversation(id, { existing = false } = {}) {
+	endTurn();
+	clearHint();
 	messages = [];
 	pendingImages = [];
 	updatePreviewStrip();
@@ -542,18 +632,23 @@ function openConversation(id) {
 	localStorage.setItem('ib_instance', instanceId);
 	syncUrl();
 	renderAll();
-	if (ws) {
-		const old = ws;
-		ws = null;
-		old.onclose = null;
-		old.onerror = null;
-		old.onmessage = null;
-		old.close();
-	}
-	retryCount = 0;
-	retryDelay = 1000;
-	connect();
+	if (existing) showLoading();
+	reconnectNow();
 	renderHistory();
+}
+
+/**
+ * Until a stored conversation arrives. Without it, opening an old chat first
+ * showed the "start a new chat" screen, as if the messages were gone.
+ */
+function showLoading() {
+	const text = document.querySelector('#empty p');
+	if (!text) return;
+	text.textContent = 'Loading conversation…';
+	clearTimeout(loadingTimer);
+	loadingTimer = setTimeout(() => {
+		if (messages.length === 0 && !streaming) renderAll();
+	}, RPC_TIMEOUT_MS);
 }
 
 function newConversation() {
@@ -570,13 +665,25 @@ function syncUrl() {
 
 newChatBtn.addEventListener('click', newConversation);
 
+function isSignedOutResponse(res) {
+	return res.type === 'opaqueredirect' || res.status === 401 || res.status === 403;
+}
+
 // ── Conversation history (D1 index, shared with the Android app) ───────────────
 async function api(path, init = {}) {
 	const res = await fetch(path, {
 		...init,
 		credentials: 'same-origin',
+		// Signed out, Cloudflare Access redirects to its login page on another
+		// origin. Followed, that surfaces only as "Failed to fetch".
+		redirect: 'manual',
 		headers: { Accept: 'application/json', ...(init.body ? { 'Content-Type': 'application/json' } : {}) },
 	});
+	if (isSignedOutResponse(res)) {
+		signedOut = true;
+		if (!isOpen()) setConnected(false);
+		throw new Error('you are signed out. Reload the page to sign in again.');
+	}
 	if (res.status === 204) return null;
 	const body = await res.json().catch(() => ({}));
 	if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
@@ -643,6 +750,8 @@ async function deleteConversation(c, button) {
 		historyItems = historyItems.filter((x) => x.id !== c.id);
 		renderHistory();
 	} catch (err) {
+		// It may be gone despite the error: show what the server has.
+		loadHistory();
 		button.disabled = false;
 		alert(`Delete failed: ${err.message}`);
 	}
@@ -690,7 +799,7 @@ function renderHistory() {
 		main.append(title, preview, meta);
 
 		const choose = () => {
-			if (c.id !== instanceId) openConversation(c.id);
+			if (c.id !== instanceId) openConversation(c.id, { existing: true });
 			toggleHistory(false);
 		};
 		item.addEventListener('click', choose);
@@ -806,43 +915,75 @@ async function detectHistory() {
 	document.getElementById('history-btn').hidden = !historyAvailable;
 }
 
-// ── WebSocket (with capped retries) ───────────────────────────────────────────
-function connect() {
-	if (retryCount >= MAX_RETRIES) {
-		setConnected(false);
-		statusTxt.textContent = 'Disconnected';
-		reconnectBtn.style.display = '';
-		console.warn(`[WS] Reached max retries (${MAX_RETRIES}); waiting for user to reconnect`);
-		return;
-	}
+// ── WebSocket ─────────────────────────────────────────────────────────────────
+const isOpen = () => !!ws && ws.readyState === WebSocket.OPEN;
 
+/** Drop the current socket without letting its close schedule a retry. */
+function dropSocket() {
+	clearTimeout(retryTimer);
+	clearTimeout(probeTimer);
+	if (!ws) return;
+	const old = ws;
+	ws = null;
+	old.onopen = null;
+	old.onclose = null;
+	old.onerror = null;
+	old.onmessage = null;
+	old.close();
+}
+
+function reconnectNow() {
+	dropSocket();
+	// What is on the page is a partial copy; the agent replays the real one.
+	if (busy) endTurn({ keep: false });
+	retryCount = 0;
+	retryDelay = 1000;
+	setConnected(false);
+	connect();
+}
+
+/** Tell "signed out" apart from "offline": both only look like a failed socket. */
+async function checkSignedOut() {
+	try {
+		const res = await fetch('/api/conversations?limit=1', { credentials: 'same-origin', redirect: 'manual' });
+		if (!isSignedOutResponse(res) || isOpen()) return;
+		signedOut = true;
+		setConnected(false);
+	} catch {
+		// Offline, which the retries already cover.
+	}
+}
+
+function connect() {
+	clearTimeout(retryTimer);
 	const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
 	const keyParam = IB_PARAMS.apiKey ? `?ib_key=${encodeURIComponent(IB_PARAMS.apiKey)}` : '';
 	const socket = new WebSocket(
 		`${proto}//${location.host}/agents/chat-agent/${encodeURIComponent(instanceId)}${keyParam}`,
 	);
 	ws = socket;
+	let opened = false;
 
 	ws.onopen = () => {
+		opened = true;
 		retryCount = 0;
 		retryDelay = 1000;
 		setConnected(true);
+		clearHint();
 	};
 
 	ws.onclose = () => {
 		// A socket replaced by openConversation() must not schedule a retry.
 		if (ws !== socket) return;
-		setConnected(false);
-		finalizeStream();
-		setBusy(false);
 		ws = null;
+		clearTimeout(probeTimer);
+		// The turn carries on in the agent. Leave what has arrived on the page;
+		// reconnecting brings the rest (see resumeStream).
+		endTurn({ keep: false });
 		retryCount++;
-		if (retryCount >= MAX_RETRIES) {
-			statusTxt.textContent = 'Disconnected';
-			reconnectBtn.style.display = '';
-			return;
-		}
-		setTimeout(connect, retryDelay);
+		setConnected(false);
+		if (!opened) checkSignedOut();
+		retryTimer = setTimeout(connect, retryDelay);
 		retryDelay = Math.min(retryDelay * 2, MAX_RECONNECT_DELAY_MS);
 	};
 
@@ -855,11 +996,65 @@ function connect() {
 		} catch {
 			return;
 		}
-		onAgentMessage(data);
+		clearTimeout(probeTimer);
+		onAgentMessage(data, socket);
 	};
 }
 
-function onAgentMessage(data) {
+/**
+ * Pick up a reply that is being written while this page (re)connects.
+ *
+ * The agent announces it and then sends this connection nothing more about the
+ * chat until the announcement is acknowledged. Unacknowledged, a reload in the
+ * middle of a reply showed an empty page until that reply had finished. The
+ * stored transcript is not pushed in this case either, so fetch it first.
+ */
+async function resumeStream(requestId, socket) {
+	let stored = null;
+	try {
+		stored = await api(`/agents/chat-agent/${encodeURIComponent(instanceId)}/get-messages`);
+	} catch (err) {
+		console.warn('[history] could not load the transcript:', err.message);
+	}
+	// Switched conversation or dropped again while that loaded.
+	if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+	endTurn({ keep: false });
+	if (Array.isArray(stored)) {
+		messages = stored;
+		renderAll();
+	}
+	setBusy(true);
+	activeRequestId = requestId;
+	cancelledRequestId = null;
+	socket.send(JSON.stringify({ type: 'cf_agent_stream_resume_ack', id: requestId }));
+}
+
+/**
+ * After sleep or a network change a socket can look open and be dead. Ask the
+ * agent for a sign of life, and reconnect if none comes.
+ */
+function checkConnection() {
+	if (signedOut) return;
+	if (!isOpen()) {
+		if (!ws || ws.readyState !== WebSocket.CONNECTING) reconnectNow();
+		return;
+	}
+	if (busy) return;
+	clearTimeout(probeTimer);
+	probeTimer = setTimeout(reconnectNow, PROBE_TIMEOUT_MS);
+	// Any cheap call does: only the fact that something answers matters.
+	ws.send(JSON.stringify({ type: 'rpc', id: `probe-${Date.now()}`, method: 'memoryList', args: ['ping', 1] }));
+}
+
+window.addEventListener('online', reconnectNow);
+document.addEventListener('visibilitychange', () => {
+	if (document.visibilityState === 'visible') checkConnection();
+});
+
+/** Chunks worth opening a bubble for when `start` was missed. */
+const CONTENT_CHUNK_RE = /^(?:text-delta|tool-)/;
+
+function onAgentMessage(data, socket) {
 	switch (data.type) {
 		case 'rpc': {
 			const p = pendingRpc.get(data.id);
@@ -882,58 +1077,30 @@ function onAgentMessage(data) {
 			}
 			break;
 
+		case 'cf_agent_stream_resuming':
+			if (data.id && data.id !== activeRequestId) resumeStream(data.id, socket);
+			break;
+
 		case 'cf_agent_use_chat_response': {
-			const { body, done, id: reqId } = data;
+			const { id: reqId } = data;
 			if (reqId && reqId === cancelledRequestId) break;
 
-			if (body) {
-				let chunk;
-				try {
-					chunk = JSON.parse(body);
-				} catch {
-					break;
-				}
-
-				switch (chunk.type) {
-					case 'start':
-						startStream(chunk.messageId ?? reqId);
-						break;
-					case 'text-delta':
-						if (!streaming) startStream(reqId);
-						appendChunk(chunk.delta ?? chunk.textDelta ?? '');
-						break;
-					case 'tool-input-start':
-					case 'tool-input-available':
-					case 'tool-call':
-						addToolPill(chunk.toolName ?? chunk.name ?? 'tool');
-						break;
-					case 'tool-output-available':
-					case 'tool-result':
-						if (!streaming) startStream(reqId);
-						break;
-					case 'tool-output-error':
-					case 'tool-error': {
-						const toolName = chunk.toolName ?? chunk.name ?? 'tool';
-						const errText = chunk.errorText ?? chunk.error ?? 'tool execution failed';
-						if (!streaming) startStream(reqId);
-						streaming.text += `\n\n*[Tool \`${toolName}\` failed: ${errText}]*`;
-						finalizeStream();
-						break;
-					}
-						case 'finish':
-							finalizeStream();
-							// A new thread now has a title; an old one moved to the top.
-							if (historyOpen) loadHistory();
-							break;
-					case 'error':
-						if (!streaming) startStream(reqId);
-						streaming.text += `\n\n*[Error: ${chunk.errorText ?? chunk.error ?? 'unknown'}]*`;
-						finalizeStream();
-						break;
-				}
+			const { chunk, error, done } = readFrame(data);
+			if (chunk?.type === 'start') {
+				startStream(chunk.messageId ?? reqId);
+			} else if (chunk) {
+				if (!streaming && CONTENT_CHUNK_RE.test(chunk.type)) startStream(reqId);
+				if (streaming && applyChunk(streaming.turn, chunk)) scheduleRender();
 			}
-
-			if (done) finalizeStream();
+			if (error) {
+				finalizeStream();
+				addNotice(`Something went wrong: ${error}`, 'error');
+			}
+			if (done) {
+				endTurn();
+				// A new thread now has a title; an old one moved to the top.
+				if (historyOpen) setTimeout(loadHistory, INDEX_SETTLE_MS);
+			}
 			break;
 		}
 
@@ -949,7 +1116,16 @@ function onAgentMessage(data) {
 // ── Sending ───────────────────────────────────────────────────────────────────
 function send() {
 	const text = inputEl.value.trim();
-	if ((!text && !pendingImages.length) || busy || !ws || ws.readyState !== WebSocket.OPEN) return;
+	if ((!text && !pendingImages.length) || busy) return;
+	if (!isOpen()) {
+		showHint(
+			signedOut
+				? 'You are signed out. Use “Sign in” at the top; your message will still be here.'
+				: 'Not connected yet. Your message is still here, so send it again in a moment.',
+		);
+		return;
+	}
+	clearHint();
 
 	const parts = [];
 	if (text) parts.push({ type: 'text', text });
@@ -968,7 +1144,7 @@ function send() {
 
 	const bubble = addRow('user', userMsg.id);
 	setBubbleContent(bubble, userMsg);
-	scrollBottom();
+	scrollBottom({ force: true });
 
 	pendingImages = [];
 	updatePreviewStrip();
@@ -992,10 +1168,9 @@ function send() {
 
 // ── Stopping ─────────────────────────────────────────────────────────────────
 /**
- * Aborts the turn in flight. The agent breaks out of its send loop *without*
- * broadcasting a terminal `done` frame, so this ends the local streaming state
- * itself — waiting for a finish that never comes would leave the UI busy.
- * Mirrors ChatViewModel.stop() in insertabot-android.
+ * Aborts the turn in flight. Frames already on their way are ignored from here
+ * (see cancelledRequestId), so the local streaming state is ended right away
+ * rather than when the agent confirms.
  */
 function stop() {
 	const requestId = activeRequestId;
@@ -1004,13 +1179,8 @@ function stop() {
 	if (ws && ws.readyState === WebSocket.OPEN) {
 		ws.send(JSON.stringify({ type: 'cf_agent_chat_request_cancel', id: requestId }));
 	}
-	if (streaming) {
-		streaming.text += '\n\n_[Stopped]_';
-		finalizeStream();
-	} else {
-		// Stopped before the first token: an empty bubble is worse than none.
-		setBusy(false);
-	}
+	endTurn();
+	addNotice('Stopped');
 }
 
 // ── Input events ───────────────────────────────────────────────────────────
@@ -1020,13 +1190,19 @@ inputEl.addEventListener('input', () => {
 });
 
 inputEl.addEventListener('keydown', (e) => {
-	if (e.key === 'Enter' && !e.shiftKey) {
+	// isComposing: Enter is picking a word in an input method, not sending.
+	if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
 		e.preventDefault();
 		send();
 	}
 });
 
-sendBtn.addEventListener('click', () => (busy ? stop() : send()));
+sendBtn.addEventListener('click', () => {
+	if (busy) stop();
+	else send();
+	// Back to the text box, except on touch, where that pops the keyboard up.
+	if (!matchMedia('(pointer: coarse)').matches) inputEl.focus();
+});
 
 // ── Boot ─────────────────────────────────────────────────────────────────────
 (function applyPlanUI() {
@@ -1065,16 +1241,23 @@ document.getElementById('history-new').addEventListener('click', () => {
 	toggleHistory(false);
 });
 document.addEventListener('keydown', (e) => {
-	if (e.key === 'Escape' && historyOpen) toggleHistory(false);
+	if (e.key !== 'Escape') return;
+	if (lightbox.classList.contains('open')) lightbox.classList.remove('open');
+	else if (historyOpen) toggleHistory(false);
+	else if (addonsOpen) toggleAddons(false);
 });
 
-document.getElementById('addons-btn').addEventListener('click', toggleAddons);
-document.getElementById('addons-close').addEventListener('click', toggleAddons);
-document.getElementById('addons-backdrop').addEventListener('click', toggleAddons);
+document.getElementById('addons-btn').addEventListener('click', () => toggleAddons());
+document.getElementById('addons-close').addEventListener('click', () => toggleAddons(false));
+document.getElementById('addons-backdrop').addEventListener('click', () => toggleAddons(false));
 document.getElementById('addons-connect-btn').addEventListener('click', connectServer);
 document.getElementById('addons-url').addEventListener('keydown', (e) => {
 	if (e.key === 'Enter') connectServer();
 });
+
+const draft = sessionStorage.getItem(DRAFT_KEY);
+if (draft) inputEl.value = draft;
+sessionStorage.removeItem(DRAFT_KEY);
 
 showEmpty();
 syncUrl();
